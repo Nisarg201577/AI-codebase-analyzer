@@ -1,119 +1,84 @@
-# AI-Assisted React Codebase Analysis and Intelligent Issue Explanation System
+# AI-Assisted React Codebase Analyzer
 
-A tool that scans a React (JSX/JS/CSS) codebase, detects CSS class-name
-conflicts and related issues using deterministic static analysis, and uses
-an LLM (provider-agnostic — Groq, OpenAI-compatible providers, or a
-locally-run [Ollama](https://ollama.com) model, configured via env vars in
-`backend/app/config.py`) to explain each issue and suggest fixes — with an
-optional chat to ask follow-up questions about a specific issue, and an
-experimental deterministic auto-fix pipeline for 3 of the 7 issue types
-(see "Auto-fixing" below).
+Upload a zipped React project (JSX/JS/CSS) and get a report of CSS class-name
+conflicts and related issues. Detection uses deterministic static analysis.
+An LLM, **Groq (`openai/gpt-oss-120b`) by default**, explains each issue,
+answers follow-up questions and suggests class names for auto-fixes.
 
-**Scope (MVP):** React projects with `.jsx`, `.js`, `.css` files (including
-CSS Modules) only. No TypeScript, no other languages, no auth.
+**Scope:** React projects with `.jsx`, `.js` and `.css` files (including CSS
+Modules). TypeScript and other languages are not supported.
 
 ---
 
-## How it works (pipeline)
+## How it works
 
 ```
 React ZIP
-  → Project Scanner            (find .jsx/.js/.css files, skip node_modules etc.)
-  → CSS Parser                 (tinycss2 — selectors, declarations, line numbers)
-  → JSX Parser + Import Resolver  (Babel via a small Node helper — className usage, imports)
-  → Codebase Relationship Model   (links CSS definitions ↔ JSX usages ↔ imports)
-  → Static Analysis / Issue Detection   (pure deterministic rules, no LLM;
-                                          Tailwind utility conflicts are
-                                          detected separately, same-element
-                                          rather than cross-file — see below)
-  → RAG                        (ChromaDB + Ollama embeddings — retrieves relevant context)
-  → LLM                        (Ollama chat model — explains issues, on demand)
-  → React Dashboard            (upload, issue list, detail view, AI chat)
+  → Project scanner        (finds .jsx/.js/.css, skips node_modules etc.)
+  → CSS parser             (tinycss2)
+  → JSX parser             (Babel, through a small Node helper)
+  → Relationship model     (CSS definitions ↔ JSX usages ↔ imports)
+  → App boundaries and import graph   (which app can reach which CSS file)
+  → Issue detection        (deterministic rules, no LLM)
+  → LLM (Groq)             (explanations and chat, on demand)
+     + optional RAG        (ChromaDB with Ollama embeddings)
+  → React dashboard
 ```
 
-Issue types detected:
+## Issue types
 
 | Type | Meaning | Severity |
 |---|---|---|
-| `css_conflict` | Same class, 2+ files, fully confirmed reachable from the same app, every shared property disagrees | High |
-| `partial_overlap_class` | Same class, conflicting properties, but not fully confirmed (or only some properties disagree) | Medium if the conflict is substantial and touches a layout/visual property, otherwise Low |
-| `duplicate_class` | Same class, 2+ files, properties agree (or don't overlap) | Low |
-| `undefined_css_class` | Used in JSX, no matching CSS rule anywhere | Medium |
-| `unused_css_class` | Defined in CSS, never used as a static className in JSX | Low/Medium* |
-| `unimported_css_file` | CSS file parsed but never imported by any JS/JSX file | Low |
-| `tailwind_utility_conflict` | 2+ Tailwind utilities on the SAME element, same responsive/state variant scope, setting the same CSS property to different values (e.g. `className="p-4 p-2"`) | Medium |
+| `css_conflict` | Same class in 2+ files, confirmed reachable from the same app, with disagreeing properties | High |
+| `partial_overlap_class` | Conflicting properties, but not fully confirmed or only partly disagreeing | Medium or Low |
+| `duplicate_class` | Same class in 2+ files, properties agree or don't overlap | Low |
+| `undefined_css_class` | Used in JSX, no matching CSS rule | Medium |
+| `unused_css_class` | Defined in CSS, never used as a static className | Medium, or Low if the project uses dynamic classNames |
+| `unimported_css_file` | CSS file never imported | Low |
+| `tailwind_utility_conflict` | Utilities on the same element and variant setting one property differently, e.g. `p-4 p-2` | Medium |
 
-\* Confidence and severity drop for `unused_css_class` if the project uses
-dynamic classNames anywhere (e.g. `clsx()`, ternaries) — we can't be fully
-sure a class isn't applied conditionally at runtime.
+Classes with the same name that are shown **not** to interact are reported
+separately as isolated duplicates.
 
-**Low-severity issues are hidden by default.** `/api/scan` only returns
-medium/high severity issues in `issues`/`total_issues` — pass
-`?include_low=true` to get everything. Low-severity findings are still
-fully computed and cached either way, so `/api/explain` and `/api/chat`
-work on them even when hidden from the default response.
+Low-severity issues are left out of the main list by default. Add
+`?include_low=true` to `/api/scan` to include them.
 
-**CSS Modules (`*.module.css`) are supported**: classes are hashed
-uniquely per file by the bundler, so they're excluded from cross-file
-conflict/duplicate/unused detection entirely (they structurally can't
-collide). The `:global(...)` escape hatch is still treated as a normal
-global class and goes through full conflict detection, since it's the one
-deliberately un-scoped case that CAN actually collide.
+In CSS Modules, locally scoped classes are excluded from cross-file conflict
+checks. `:global(...)` classes are checked like normal classes.
 
 ---
+
+## Tech stack
+
+- **Backend:** Python, FastAPI, tinycss2, SQLite, ChromaDB
+- **JSX parsing:** Node.js with Babel
+- **Frontend:** React 19, Vite
+- **LLM:** Groq API (any OpenAI-compatible provider also works)
 
 ## Project structure
 
 ```
-project/
-├── backend/            FastAPI + Python — scanning, parsing, analysis, RAG/LLM
-│   ├── app/             all backend source
-│   ├── js_helper/        Node/Babel script the Python backend calls for JSX parsing
-│   ├── sample_project/    a tiny fixture React project used by the test scripts
-│   ├── test_*.py           standalone test scripts (no server needed) for each phase
-│   └── requirements.txt
-└── frontend/            React + Vite — upload UI, dashboard, chat
-    └── src/
+backend/
+  app/               API, scanning, parsing, analysis, fixing, LLM code
+  js_helper/         Babel parser called from Python
+  sample_project/    small test fixture
+  sample_multiapp_project/   multi-app test fixture
+  test_*.py          standalone test scripts
+  requirements.txt
+frontend/
+  src/               landing, login, upload and results screens
 ```
 
 ---
 
-## One-time setup
+## Setup
 
-### 1. Install Python 3.11+ and Node.js 18+
-Both should already be on your machine if you've followed this project's
-build so far. Check with:
-```
-python --version
-node --version
-```
+### Requirements
+- Python 3.11 or newer
+- Node.js 20.19+ or 22.12+
+- A Groq API key from https://console.groq.com
 
-### 2. Choose an LLM provider
-
-The steps below set up **Ollama** (free, local, no API key) since that's
-this project's default — but `backend/app/config.py` reads
-`LLM_PROVIDER`/`LLM_MODEL`/`LLM_API_KEY`/`LLM_BASE_URL` from the
-environment, so any OpenAI-compatible provider (Groq, OpenAI, Together,
-Fireworks, ...) works by setting those env vars instead of installing
-Ollama at all. If you're using a hosted provider, skip to step 4.
-
-Download Ollama from **https://ollama.com** and install it (Windows/Mac/Linux
-installer, a few clicks). It runs automatically in the background after
-install.
-
-### 3. Pull the two models this project uses
-```
-ollama pull llama3.2:1b
-ollama pull nomic-embed-text
-```
-`llama3.2:1b` (~1.3 GB) is the chat model used for explanations and chat.
-`nomic-embed-text` (~274 MB) powers the RAG retrieval step. Together
-that's about **1.6 GB** of disk — chosen deliberately small. If you have
-a bit more space and want noticeably better-quality explanations, you can
-switch to `llama3.2:3b` (~2 GB) instead — just change `OLLAMA_CHAT_MODEL`
-in `backend/app/config.py` and re-pull.
-
-### 4. Set up the backend
+### Backend
 ```
 cd backend
 python -m venv venv
@@ -127,7 +92,14 @@ npm install
 cd ..
 ```
 
-### 5. Set up the frontend
+Create `backend/.env`:
+```
+LLM_API_KEY=your_groq_api_key
+```
+
+`.env` is listed in `.gitignore`. Never commit your key.
+
+### Frontend
 ```
 cd frontend
 npm install
@@ -135,144 +107,135 @@ npm install
 
 ---
 
-## Running the project
+## Running
 
-You need **three things running** at once, each in its own terminal:
-
-**Terminal 1 — Ollama** (usually already running after install; if not):
+**Terminal 1, backend** (from `backend/`, with the venv active):
 ```
-ollama serve
-```
-
-**Terminal 2 — Backend:**
-```
-cd backend
-venv\Scripts\activate
 uvicorn app.main:app --reload
 ```
-Runs on **http://127.0.0.1:8000**. Visit `/docs` for interactive API docs.
+API: http://127.0.0.1:8000 (interactive docs at `/docs`)
 
-**Terminal 3 — Frontend:**
+**Terminal 2, frontend** (from `frontend/`):
 ```
-cd frontend
 npm run dev
 ```
-Runs on **http://localhost:5173** — open this in your browser.
+Open http://localhost:5173
+
+The frontend's backend address is set in `frontend/src/api/analysisApi.js`
+(`API_BASE_URL`, default `http://127.0.0.1:8000`).
+
+### Optional: Ollama for RAG
+Ollama is **not needed** for explanations or chat. It only supplies embeddings
+for extra retrieved context. Without it, that step is skipped.
+
+```
+ollama pull nomic-embed-text
+```
 
 ---
 
 ## Using it
 
-1. Zip up a React project (or use `backend/sample_project` — zip that folder
-   as a quick test).
-2. Open http://localhost:5173, drag in the zip, click **Analyze Project**.
-3. You'll land on the dashboard: summary stats, a filterable issue list,
-   and a detail panel.
-4. Click any issue — an AI explanation and recommendation generate
-   on-demand (this is what makes analysis itself fast even on big projects:
-   the scan returns instantly, and the LLM only runs for issues you
-   actually look at).
-5. Use the chat panel next to the detail view to ask follow-up questions
-   about that specific issue.
+1. Zip a React project (or `backend/sample_project`).
+2. Open the app, then sign up, log in or continue as guest.
+3. Upload the zip and click **Analyze Project**.
+4. Select an issue. Its AI explanation is generated automatically.
+5. Ask follow-up questions in the chat panel. It also understands commands
+   such as "Generate a fix", "Validate the fix" and "Fix it".
+6. Fix one issue or all fixable issues, then download the fixed project as a zip.
 
 ---
 
-## Testing without the frontend
+## Auto-fixing
 
-Each backend phase has a standalone test script that runs against the
-bundled `sample_project` fixture — useful for confirming a phase works in
-isolation:
+Available for `css_conflict`, `partial_overlap_class` and `duplicate_class`.
 
-```
-cd backend
-venv\Scripts\activate
-python test_scanner.py          # Phase 1: file scanning
-python test_css_parser.py       # Phase 2: CSS parsing
-python test_jsx_parser.py       # Phase 3: JSX parsing + import resolution
-python test_issue_detector.py   # Phase 4: full static analysis pipeline
-python test_rag_explain.py      # Phase 5: RAG + LLM explanation (needs an LLM provider configured)
-python test_scope_aware_conflicts.py     # reachability-based conflict classification
-python test_reachability_fallback.py     # unresolved-app-boundary edge case (regression)
-python test_css_modules.py               # CSS Modules support
-python test_tailwind_conflicts.py        # Tailwind utility-conflict detector
-python test_ai_rename_suggester.py       # LLM-assisted fix naming (mocked LLM, no provider needed)
-python test_fix_patch.py                 # fix planning + patch generation
-```
+- Fixes are planned and patched by deterministic code.
+- Each fix is validated in a sandbox copy by running the analyzer again, with
+  up to 3 attempts.
+- The LLM only suggests replacement class names, which are checked before use.
+- Your original upload is not edited. Fixes are delivered in a downloaded zip.
 
-You can also test the live API directly via `/docs`, or with curl:
-```
-curl -X POST http://127.0.0.1:8000/api/scan -F "file=@sample_project.zip"
-```
+Review the changes before using them.
+
+---
+
+## Configuration
+
+Set these in `backend/.env`. All except `LLM_API_KEY` have defaults.
+
+| Variable | Default |
+|---|---|
+| `LLM_PROVIDER` | `groq` |
+| `LLM_MODEL` | `openai/gpt-oss-120b` |
+| `LLM_API_KEY` | empty |
+| `LLM_BASE_URL` | `https://api.groq.com/openai/v1` |
+| `LLM_MAX_REQUESTS_PER_MINUTE` | `28` |
+| `LLM_MAX_TOKENS_PER_MINUTE` | `8000` |
+| `LLM_MAX_RETRIES` | `3` |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` |
+| `OLLAMA_EMBED_MODEL` | `nomic-embed-text` |
+| `CORS_ALLOWED_ORIGINS` | localhost:5173 and the project's Vercel URLs |
+| `MAX_UPLOAD_SIZE_MB` | `50` |
+| `MAX_UNCOMPRESSED_SIZE_MB` | `500` |
+| `RATE_LIMIT_SCAN_PER_MINUTE` | `10` |
+| `RATE_LIMIT_LLM_PER_MINUTE` | `20` |
 
 ---
 
 ## API endpoints
 
-| Endpoint | Method | What it does |
+| Endpoint | Method | Purpose |
 |---|---|---|
 | `/` | GET | Health check |
-| `/api/scan` | POST | Upload a zip, get back all detected issues (fast — no LLM calls). Query param `include_low` (default `false`) controls whether low-severity issues are included. |
-| `/api/explain/{job_id}/{issue_id}` | POST | Generate the AI explanation + recommendation for one issue (cached after first call) |
-| `/api/chat/{job_id}/{issue_id}` | POST | Send a chat message scoped to one issue; body: `{"message": "..."}` |
-| `/api/plan-fix/{job_id}/{issue_id}` | POST | Deterministically plan a fix (rename or consolidate) for a `css_conflict`/`partial_overlap_class`/`duplicate_class` issue — see "Auto-fixing" below |
-| `/api/generate-patch/{job_id}/{issue_id}` | POST | Turn a fix plan into an actual line-level patch |
-| `/api/validate-patch/{job_id}/{issue_id}` | POST | Sandbox-validate a generated patch before applying it |
-| `/api/fix/{job_id}/{issue_id}` | POST | Run plan → generate → validate → apply in one call |
+| `/api/scan` | POST | Upload a zip and get issues (no LLM calls) |
+| `/api/explain/{job_id}/{issue_id}` | POST | Explain one issue |
+| `/api/chat/{job_id}/{issue_id}` | POST | Chat about one issue: `{"message": "..."}` |
+| `/api/plan-fix/{job_id}/{issue_id}` | POST | Plan a fix |
+| `/api/generate-patch/{job_id}/{issue_id}` | POST | Generate a patch |
+| `/api/validate-patch/{job_id}/{issue_id}` | POST | Validate a patch |
+| `/api/fix/{job_id}/{issue_id}` | POST | Plan, patch and validate |
+| `/api/fix/{job_id}/{issue_id}/download` | POST | Download with one fix applied |
+| `/api/fix-all/{job_id}` | POST | Run all fixes and wait for the result |
+| `/api/fix-all/{job_id}/start` | POST | Run all fixes in the background |
+| `/api/fix-all/{job_id}/progress` | GET | Bulk fix progress |
+| `/api/fix-all/{job_id}/download` | POST | Download with all validated fixes applied |
 
-**Auto-fixing scope:** only `css_conflict`, `partial_overlap_class`, and
-`duplicate_class` are fixable — `isolated_duplicate` is explicitly
-excluded (two same-named classes proven NOT to interact shouldn't be
-touched), and `unused_css_class`/`undefined_css_class`/
-`unimported_css_file`/`tailwind_utility_conflict` don't have an automated
-fix strategy yet. The fix planner and patch generator are fully
-deterministic (blast-radius-based file selection, word-boundary-safe
-regex patching, refuses to guess on ambiguous matches) — the LLM's only
-role in this pipeline is suggesting a more descriptive replacement class
-name than the mechanical `{filename}-{classname}` default, and even that
-suggestion is validated and deduplicated by plain Python before it's ever
-used, not trusted as-is.
-
-**Note on jobs:** analyzed projects are cached in memory, keyed by `job_id`.
-This resets if you restart the backend — you'll need to re-upload and
-re-scan after a restart before `/api/explain` or `/api/chat` will work
-against that job again.
+Scan results are saved in SQLite (`backend/analyzer.db`) and survive a backend
+restart. AI explanations, chat history and fix results are kept in memory only.
 
 ---
 
-## Known limitations (intentional MVP scope)
+## Testing
 
-- **CSS selector support**: only simple class selectors (`.foo`, `.foo.bar`)
-  and CSS Modules' `:global(...)` wrapper. Descendant selectors, IDs, tags,
-  and pseudo-classes are recorded but excluded from conflict/usage analysis.
-- **CSS Modules**: supported for the common case (`import styles from
-  './x.module.css'`, `styles.foo` / `styles['foo']`, including inside
-  `clsx()`/ternaries). Re-exported/aliased module imports and SCSS module
-  nesting are not yet handled.
-- **Tailwind**: a separate same-element utility-conflict detector (not
-  part of the cross-file reachability engine — see `tailwind_conflicts.py`)
-  catches classes that set the same CSS property with different values in
-  the same variant scope (e.g. `p-4 p-2`). It only classifies utilities in
-  a specific, deliberately conservative set of property families
-  (spacing, sizing, display, position, flex alignment, z-index,
-  font-weight/size, text-align, text/background/border color,
-  border-radius, opacity, overflow) — an unrecognized utility is silently
-  skipped rather than guessed at. No styled-components support.
-- **Dynamic classNames**: best-effort extraction from `clsx()`, template
-  literals, ternaries, `&&`, and CSS Modules member expressions. Genuinely
-  dynamic values (a bare variable, an unrecognized function call) can't be
-  resolved to a class name.
-- **In-memory job cache**: no database — restarting the backend clears
-  all analyzed jobs.
-- **No authentication or rate limiting**: `/api/scan` and friends are
-  open to anyone who can reach the server, including LLM-calling
-  endpoints — do not deploy this publicly as-is.
-- **Auto-fixing covers 3 of 7 issue types** (see "Auto-fixing" above) and
-  hasn't been run against a large real-world codebase yet — treat
-  generated patches as a starting point to review, not a black box to
-  trust blindly.
+Run test scripts from `backend/` with the venv active, for example:
+```
+python test_scanner.py
+python test_css_parser.py
+python test_jsx_parser.py
+python test_issue_detector.py
+python test_scope_aware_conflicts.py
+python test_fix_patch.py
+python test_persistence.py
+python test_api_security.py
+```
 
-## Explicitly out of scope (per project spec)
+---
 
-No support for Python/Java/C++ codebases, no VS Code extension, no GitHub
-integration, no authentication, no multi-agent system, no fine-tuning, no
-enterprise features.
+## Known limitations
+
+- **Login is a demo only.** Accounts, including passwords in plain text, are
+  stored in the browser's localStorage. The API itself has no authentication.
+  Don't reuse a real password.
+- **Data leaves your machine.** Explanations, chat and rename suggestions send
+  details about your code to the configured LLM provider.
+- **Rate limits** are per process and in memory. Groq's free tier can make bulk
+  fixes slow.
+- **RAG** currently works only for the first project analyzed after the backend
+  starts, because the ChromaDB collection name is reused.
+- **CSS selectors:** conflict analysis covers simple class selectors and
+  `:global(...)`. Descendant selectors, IDs, tags and pseudo-classes are not
+  analyzed.
+- **Dynamic classNames** are extracted on a best-effort basis.
+- **Tailwind** checks cover a limited set of utility families.
+- **Not supported:** styled-components, TypeScript, SCSS module nesting.
