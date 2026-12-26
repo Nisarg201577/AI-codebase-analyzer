@@ -1,0 +1,684 @@
+diff --git a/backend/app/ai_context_builder.py b/backend/app/ai_context_builder.py
+index 9b27cb7..e81f99d 100644
+--- a/backend/app/ai_context_builder.py
++++ b/backend/app/ai_context_builder.py
+@@ -154,12 +154,30 @@ def build_issue_context(issue: Issue, job) -> str:
+ 
+     others = _other_definitions_elsewhere(issue, job)
+     if others:
+-        lines.append(f"\nOther definitions of '.{issue.class_name}' elsewhere in the project (NOT part of this finding):")
+-        for o in others:
++        # Cost control: this list is unbounded by construction — for a
++        # very common class name (e.g. ".container") in a large project it
++        # can run to hundreds of entries, and this whole context string is
++        # resent verbatim on every explain/rename/chat-turn call touching
++        # this issue. Capping it keeps prompt size (and therefore per-call
++        # token cost) bounded regardless of project size; the LLM only
++        # ever needs a representative sample to reason about "is this
++        # THIS finding or a different one", not an exhaustive inventory —
++        # the exact count is still given so nothing is silently hidden.
++        MAX_OTHER_DEFINITIONS_SHOWN = 10
++        shown = others[:MAX_OTHER_DEFINITIONS_SHOWN]
++        lines.append(
++            f"\nOther definitions of '.{issue.class_name}' elsewhere in the project "
++            f"(NOT part of this finding) — {len(others)} total"
++            + (f", showing the first {len(shown)}" if len(others) > len(shown) else "")
++            + ":"
++        )
++        for o in shown:
+             lines.append(
+                 f"  - '{o['file_path']}':{o['line_number']} in application "
+                 f"'{o['application']}', reachable from: {o['reachable_from_applications'] or ['(unreached)']}"
+             )
++        if len(others) > len(shown):
++            lines.append(f"  - ...and {len(others) - len(shown)} more (omitted for brevity).")
+     else:
+         lines.append(f"\nNo other definitions of '.{issue.class_name}' exist elsewhere in the project.")
+ 
+diff --git a/backend/app/ai_rename_suggester.py b/backend/app/ai_rename_suggester.py
+index 3549549..760ee2d 100644
+--- a/backend/app/ai_rename_suggester.py
++++ b/backend/app/ai_rename_suggester.py
+@@ -41,7 +41,6 @@ existed, using the same convention computed mechanically instead.
+ import re
+ from typing import Optional
+ 
+-from .ai_context_builder import build_issue_context
+ from .llm_client import call_llm_chat
+ 
+ # snake_case, must start with a letter — a valid, boring, safe CSS
+@@ -92,6 +91,29 @@ def suggest_class_name(issue, plan, job, target_file: Optional[str] = None) -> O
+     single "the" target file to fall back to.
+     """
+     target_file = target_file or plan.target_file
++
++    # Cost control: the same (issue, target_file) pair gets asked here
++    # repeatedly across the pipeline — preview (/api/generate-patch),
++    # sandbox validation (/api/validate-patch, which regenerates the patch
++    # independently), the fix loop's first attempt, and a bulk fix-all run
++    # touching the same issue — and a SUCCESSFUL answer never changes for
++    # a given job. See job_cache.py's rename_suggestion_cache docstring.
++    #
++    # Only a successful suggestion is cached. A failure here (LLM
++    # unreachable, a transient 429, or a response that didn't fit the
++    # required format) is NOT cached as a permanent "no suggestion" —
++    # llm_client.py already retries transient errors internally, but if
++    # every retry is exhausted this call still falls back to the
++    # mechanical name for THIS attempt only. Caching that failure would
++    # permanently lock the issue out of ever getting an AI name for the
++    # rest of the job just because of one bad moment, even though a later
++    # call (e.g. a retry attempt on a different candidate file, or the
++    # user re-triggering /api/fix) might well succeed.
++    cache = getattr(job, "rename_suggestion_cache", None)
++    cache_key = (issue.id, target_file)
++    if cache is not None and cache_key in cache:
++        return cache[cache_key]
++
+     mechanical_slug = _file_stem_slug(target_file)
+     expected_suffix = f"_{issue.class_name}"
+ 
+@@ -106,46 +128,67 @@ def suggest_class_name(issue, plan, job, target_file: Optional[str] = None) -> O
+         "'OrderSummaryV2.css' and class 'title', respond exactly "
+         "'order_summary_v2_title'."
+     )
+-    context = build_issue_context(issue, job)
++    # Deliberately NOT build_issue_context(issue, job) here. This call's
++    # job is narrow — slugify a file name — and the full context block
++    # (codebase/relationship/CSS/React context, analyzer evidence, every
++    # other definition of this class elsewhere in the project) answers a
++    # completely different question ("why is this a conflict") that this
++    # prompt never asks. That block commonly runs 600-1000+ tokens; on
++    # Groq's free tier, openai/gpt-oss-120b is capped at 8,000 tokens/
++    # MINUTE (a much tighter ceiling than its 30 requests/minute cap —
++    # see config.py's LLM_MAX_TOKENS_PER_MINUTE), so sending it on every
++    # one of potentially hundreds of rename calls in a bulk fix-all run
++    # was burning through that budget in a handful of calls, well before
++    # the request-count pacer ever kicked in. The two lines below are all
++    # the model actually needs.
+     prompt = (
+-        f"{context}\n\n"
+-        f"The fix plan is renaming the class '.{issue.class_name}' in "
+-        f"'{target_file}' (the smaller-blast-radius side of this "
+-        f"conflict, per the ANALYZER EVIDENCE above) to "
+-        f"'<slug>{expected_suffix}'. Give the slugified file name for "
+-        f"'{target_file}', combined with the class name as instructed."
++        f"File: '{target_file}'\n"
++        f"CSS class: '.{issue.class_name}'\n\n"
++        f"Give the slugified file name for '{target_file}', combined with "
++        f"the class name as instructed: '<slug>{expected_suffix}'."
+     )
+-    raw = call_llm_chat(prompt, system=system_prompt)
+-
++    # This call only ever needs a single short slug back (e.g.
++    # "order_summary_v2_title") — a tiny max_tokens keeps the cheapest,
++    # most frequent LLM call in the whole pipeline (one per rename
++    # attempt, potentially hundreds per bulk fix-all run) as cheap as
++    # possible rather than paying for llm_client.py's general-purpose
++    # default budget on every call.
++    raw = call_llm_chat(prompt, system=system_prompt, max_tokens=20)
++
++    result: Optional[str] = None
+     if raw.startswith("["):
+         # llm_client.py's soft-failure convention (unavailable/timeout/
+         # HTTP error all come back as a bracketed message, never raise) —
+         # fall back rather than treat the error text itself as a name.
+-        return None
+-
+-    candidate = raw.strip().strip('"').strip("'").strip(".")
+-    if not candidate:
+-        return None
+-    # Defensive: take only the first line/token in case the model added
+-    # any explanation despite the system prompt telling it not to.
+-    candidate = candidate.splitlines()[0].strip().split()[0]
+-    candidate = _to_snake_case(candidate)
+-
+-    if not candidate or len(candidate) > MAX_NAME_LENGTH or not VALID_CLASS_NAME.match(candidate):
+-        return None
+-
+-    # Hard enforcement of the filename_classname convention: the LLM may
+-    # only have slugified the filename part. If it dropped, altered, or
+-    # forgot the original class name suffix, its answer is untrustworthy
+-    # for THIS convention (even if it's a "valid" class name on its own) —
+-    # reject rather than silently accept a different scheme.
+-    if not candidate.endswith(expected_suffix) or candidate == expected_suffix.lstrip("_"):
+-        return None
+-    slug_part = candidate[: -len(expected_suffix)]
+-    if not slug_part:
+-        return None
+-
+-    return candidate
++        result = None
++    else:
++        candidate = raw.strip().strip('"').strip("'").strip(".")
++        if candidate:
++            # Defensive: take only the first line/token in case the model
++            # added any explanation despite the system prompt telling it
++            # not to.
++            candidate = candidate.splitlines()[0].strip().split()[0]
++            candidate = _to_snake_case(candidate)
++
++        if (
++            candidate
++            and len(candidate) <= MAX_NAME_LENGTH
++            and VALID_CLASS_NAME.match(candidate)
++            # Hard enforcement of the filename_classname convention: the
++            # LLM may only have slugified the filename part. If it
++            # dropped, altered, or forgot the original class name suffix,
++            # its answer is untrustworthy for THIS convention (even if
++            # it's a "valid" class name on its own) — reject rather than
++            # silently accept a different scheme.
++            and candidate.endswith(expected_suffix)
++            and candidate != expected_suffix.lstrip("_")
++            and candidate[: -len(expected_suffix)]
++        ):
++            result = candidate
++
++    if cache is not None and result is not None:
++        cache[cache_key] = result
++    return result
+ 
+ 
+ def mechanical_class_name(css_file_path: str, class_name: str) -> str:
+diff --git a/backend/app/chat.py b/backend/app/chat.py
+index 94ceca1..cb85657 100644
+--- a/backend/app/chat.py
++++ b/backend/app/chat.py
+@@ -14,6 +14,18 @@ from .rag import _build_query
+ from .vector_store import retrieve_context
+ from .ai_context_builder import build_issue_context, CONTEXT_GUARDRAIL
+ 
++# Cost control: the full ISSUE CONTEXT block plus the whole conversation
++# so far is resent on EVERY turn (that's how the chat-completions API
++# works — there's no server-side session). With no cap, a long back-and-
++# forth about one issue grows the prompt, and therefore the cost, of
++# every subsequent turn — roughly quadratic total cost across a long
++# conversation. Keeping only the most recent turns bounds that per-turn
++# cost; the issue's own structured context (which is what actually
++# anchors the answer, per this module's docstring) is always included in
++# full regardless, so trimming older chat turns doesn't lose the facts
++# the model needs, just older small-talk.
++MAX_HISTORY_MESSAGES = 12  # ~6 user/assistant exchanges
++
+ CHAT_SYSTEM_PROMPT = (
+     "You are a senior frontend engineer helping a developer understand ONE "
+     "specific static-analysis finding about CSS class usage in their React "
+@@ -37,7 +49,11 @@ def continue_chat(
+     messages = [
+         {"role": "system", "content": f"{CHAT_SYSTEM_PROMPT}\n\nISSUE CONTEXT:\n{context}"}
+     ]
+-    messages.extend(history)
++    # Only the most recent turns are replayed — see MAX_HISTORY_MESSAGES
++    # above. `history` itself (job.chat_history) is left untouched here;
++    # main.py still appends every turn to it and the frontend still shows
++    # the full transcript, this only trims what gets RESENT to the LLM.
++    messages.extend(history[-MAX_HISTORY_MESSAGES:])
+     messages.append({"role": "user", "content": user_message})
+ 
+     return call_llm_chat_conversation(messages)
+diff --git a/backend/app/config.py b/backend/app/config.py
+index 26eddde..43c04e3 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -61,7 +61,6 @@ LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+ # Ollama uninstalled) and nothing breaks.
+ OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+ OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
+-
+ # ---- API security (Phase D slice 2) ----
+ # Comma-separated list of allowed frontend origins, e.g.
+ # "http://localhost:5173,https://myapp.example.com". Defaults to the
+@@ -98,4 +97,38 @@ MAX_UNCOMPRESSED_SIZE_MB = int(os.getenv("MAX_UNCOMPRESSED_SIZE_MB", "500"))
+ # local, no LLM call), a tighter one for anything that calls an LLM
+ # (explain/chat/fix) since those cost real money per request.
+ RATE_LIMIT_SCAN_PER_MINUTE = int(os.getenv("RATE_LIMIT_SCAN_PER_MINUTE", "10"))
+-RATE_LIMIT_LLM_PER_MINUTE = int(os.getenv("RATE_LIMIT_LLM_PER_MINUTE", "20"))
+\ No newline at end of file
++RATE_LIMIT_LLM_PER_MINUTE = int(os.getenv("RATE_LIMIT_LLM_PER_MINUTE", "20"))
++
++# ---- Outbound LLM provider pacing (see llm_client.py) ----
++# RATE_LIMIT_LLM_PER_MINUTE above throttles INCOMING requests to our own
++# API's LLM-calling endpoints. It does nothing to pace the OUTBOUND calls
++# a single one of those endpoints can fan out into internally — /api/fix-
++# all plans/patches/validates every issue in a job, and every
++# rename_scoped_class issue costs one outbound call to the LLM provider.
++# A project with a few hundred such issues can burst far more than 20
++# outbound calls in a minute even though it was only ever ONE inbound
++# request, which is what trips the PROVIDER's own per-minute limit (Groq
++# free tier is commonly 30/min for some models) and comes back as HTTP
++# 429. Set this to whatever your actual provider/plan allows; the default
++# is deliberately conservative.
++LLM_MAX_REQUESTS_PER_MINUTE = int(os.getenv("LLM_MAX_REQUESTS_PER_MINUTE", "28"))
++
++# The tighter of the two ceilings in practice. Groq's free tier for the
++# default model here (openai/gpt-oss-120b) is 30 requests/minute AND
++# separately 8,000 TOKENS/minute (confirmed against
++# https://console.groq.com/docs/rate-limits) — the token ceiling binds
++# first on almost every call, since a single explain/chat call's prompt
++# (structured issue context + retrieved RAG chunks) can run several
++# hundred tokens on its own. Pacing by request count alone (above) was
++# not enough; this estimates prompt+completion tokens per call and paces
++# THAT against a trailing 60s window too. If you're on a different
++# provider/plan, check its actual TPM limit and set this to match — a
++# too-high value here just means you'll still see 429s; a too-low value
++# only costs you some throughput, never correctness.
++LLM_MAX_TOKENS_PER_MINUTE = int(os.getenv("LLM_MAX_TOKENS_PER_MINUTE", "8000"))
++
++# How many times to retry a single outbound LLM call after a 429 (rate
++# limited) or 5xx (transient server error) response, honoring the
++# provider's Retry-After header when present, before giving up and
++# falling back to llm_client.py's soft-failure message for that call.
++LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "3"))
+\ No newline at end of file
+diff --git a/backend/app/fix_loop.py b/backend/app/fix_loop.py
+index 522bc79..88b8bf1 100644
+--- a/backend/app/fix_loop.py
++++ b/backend/app/fix_loop.py
+@@ -30,6 +30,27 @@ from .fix_planner import plan_fix
+ 
+ MAX_ATTEMPTS = 3
+ 
++# Which issues a bulk "fix all" run should even attempt, mirroring
++# /api/scan's own default view exactly (see main.py's scan_upload):
++#   - isolated_duplicate is never fixable (fix_planner.py refuses it
++#     outright per the spec's own guardrail) — excluding it here doesn't
++#     change what gets FIXED, only what gets reported as part of the run,
++#     so the bulk result's total_issues matches what the person actually
++#     saw as "issues found" instead of a much larger internal count that
++#     silently included findings the report never showed them.
++#   - low-severity issues are excluded by default for the same reason
++#     /api/scan hides them by default: they're real, but noisy, and a
++#     "142 issues found" report followed by a bulk-fix run that silently
++#     processes 500+ is a confusing mismatch even though the extra ones
++#     cost nothing to skip. include_low mirrors /api/scan's own query
++#     param so turning it on here is an explicit, deliberate choice.
++def fixable_issues(issues: List[Issue], include_low: bool = False) -> List[Issue]:
++    return [
++        i for i in issues
++        if i.conflict_category != "isolated_duplicate"
++        and (include_low or i.severity != "low")
++    ]
++
+ # Sandbox validation used to be the expensive step in a bulk run — a full
+ # copytree of the project plus a full re-parse/re-analysis pass PER
+ # ATTEMPT. sandbox_validator.py's incremental path (see its module
+@@ -169,6 +190,7 @@ def attempt_validated_fix_all(
+     job_id: str,
+     max_workers: int = DEFAULT_BULK_WORKERS,
+     progress: Optional[dict] = None,
++    include_low: bool = False,
+ ) -> BulkFixResult:
+     """
+     Runs attempt_validated_fix() above for EVERY issue in the job, up to
+@@ -196,12 +218,14 @@ def attempt_validated_fix_all(
+     state — "312 of 528 done" — instead of staring at a single button for
+     however long the whole run takes.
+     """
++    issues = fixable_issues(job.issues, include_low=include_low)
++
+     results: List[BulkFixIssueResult] = []
+     fixed = failed = skipped = 0
+     lock = threading.Lock()
+ 
+     with ThreadPoolExecutor(max_workers=max_workers) as pool:
+-        future_to_issue = {pool.submit(_process_one_issue_for_bulk, issue, job): issue for issue in job.issues}
++        future_to_issue = {pool.submit(_process_one_issue_for_bulk, issue, job): issue for issue in issues}
+ 
+         for future in as_completed(future_to_issue):
+             issue = future_to_issue[future]
+@@ -236,7 +260,7 @@ def attempt_validated_fix_all(
+ 
+     return BulkFixResult(
+         job_id=job_id,
+-        total_issues=len(job.issues),
++        total_issues=len(issues),
+         plannable_issues=fixed + failed,
+         fixed_count=fixed,
+         failed_count=failed,
+diff --git a/backend/app/job_cache.py b/backend/app/job_cache.py
+index dd6774c..9c8ffbe 100644
+--- a/backend/app/job_cache.py
++++ b/backend/app/job_cache.py
+@@ -41,6 +41,19 @@ class JobData:
+         self.root_path = root_path                    # Phase 5 — needed to read/patch real source files
+         self.collection = None  # built lazily on first /api/explain call for this job
+         self.chat_history: Dict[str, List[dict]] = {}  # issue_id -> [{"role", "content"}, ...]
++        # Cost control: memoizes ai_rename_suggester.suggest_class_name()'s
++        # result per (issue_id, target_file). Without this, the SAME rename
++        # decision was being re-fetched from the LLM on every call that
++        # touches that issue+file — /api/generate-patch (preview),
++        # /api/validate-patch (which regenerates the patch itself),
++        # /api/fix's first attempt, and again inside /api/fix-all's
++        # per-issue loop — even though the answer is always the same
++        # deterministic-given-the-same-inputs question. Keyed by
++        # (issue_id, target_file) rather than issue_id alone because
++        # rename_all_but_one plans call it once per file for the same
++        # issue. Cleared implicitly per job (new job = new dict); a fresh
++        # scan/job intentionally gets fresh suggestions.
++        self.rename_suggestion_cache: Dict[tuple, Optional[str]] = {}
+         # Phase 7 — remembers the most recent plan/patch/validation per issue,
+         # so chat commands like "Validate the fix." can refer back to
+         # whatever "Generate a fix." just produced, within the same session.
+diff --git a/backend/app/llm_client.py b/backend/app/llm_client.py
+index e0ff2db..e5e1692 100644
+--- a/backend/app/llm_client.py
++++ b/backend/app/llm_client.py
+@@ -18,15 +18,166 @@ for the actual code change).
+ Both chat functions fail SOFTLY (return a message) rather than crashing
+ the whole API request if the provider is unreachable or misconfigured —
+ analysis and fixing should still work even without an LLM configured.
++
++COST/RATE CONTROLS (added)
++---------------------------
++1. max_tokens is now ALWAYS sent, not left to the provider's default
++   (some providers default to very large — occasionally "no limit" —
++   completion budgets). Every caller in this codebase asks for short,
++   bounded output (a one-word slug, a two-section <120-word explanation,
++   a short chat reply), so the ceiling below is generous for those use
++   cases while still capping worst-case cost/latency per call if a model
++   ever ignores its prompt instructions and rambles.
++2. _LLM_CONCURRENCY_LIMIT bounds how many chat-completions requests can
++   be in flight AT ONCE across the whole process, regardless of how many
++   threads try to call in.
++3. _RequestPacer proactively throttles to LLM_MAX_REQUESTS_PER_MINUTE
++   outbound calls/minute, process-wide. This is the piece concurrency
++   capping alone doesn't give you: 4 concurrent workers each finishing a
++   call in ~1s can still easily produce 100+ calls/minute, well past a
++   free-tier provider's own RPM limit. rate_limit.py's per-minute counter
++   only throttles INCOMING requests to our API's LLM-calling endpoints —
++   it has no visibility into fix_loop.py's attempt_validated_fix_all(),
++   which can fan a SINGLE /api/fix-all call out into one outbound LLM
++   call per rename_scoped_class issue, across up to 12 worker threads.
++   This pacer is what actually keeps that fan-out under the provider's
++   real limit instead of just queuing it locally and still bursting.
++4. On a 429 (rate limited) or 5xx (transient) response, retry up to
++   LLM_MAX_RETRIES times, honoring the provider's Retry-After header when
++   given (falling back to exponential backoff otherwise), instead of
++   immediately soft-failing. Without this, a single transient 429 during
++   a bulk run was being treated as a hard "no AI suggestion" for that
++   issue — indistinguishable from the model genuinely being unavailable —
++   which wastes the whole attempt rather than just waiting a beat and
++   trying again.
+ """
++import random
++import threading
++import time
+ from typing import List, Optional
+ 
+ import requests
+ 
+-from .config import LLM_PROVIDER, LLM_MODEL, LLM_API_KEY, LLM_BASE_URL, OLLAMA_BASE_URL, OLLAMA_EMBED_MODEL
++from .config import (
++    LLM_PROVIDER, LLM_MODEL, LLM_API_KEY, LLM_BASE_URL, OLLAMA_BASE_URL,
++    OLLAMA_EMBED_MODEL, LLM_MAX_REQUESTS_PER_MINUTE, LLM_MAX_TOKENS_PER_MINUTE,
++    LLM_MAX_RETRIES,
++)
++
++# Hard ceiling on completion length per call. Overridable via config if a
++# future caller genuinely needs longer output — none currently do.
++DEFAULT_MAX_TOKENS = 400
++
++# How many chat-completions calls may be in flight at once, process-wide.
++# Deliberately modest: this is a queuing limit for OUR outbound burst, not
++# a throughput target — the provider's own per-minute/per-second limits
++# are the real ceiling, and a small number here just keeps us from
++# slamming all of them open simultaneously during a bulk fix-all run.
++_LLM_CONCURRENCY_LIMIT = 4
++_llm_semaphore = threading.Semaphore(_LLM_CONCURRENCY_LIMIT)
++
++
++def _estimate_tokens(text: str) -> int:
++    """Cheap token-count estimate (~4 chars/token for English text) — no
++    tokenizer dependency for this codebase's provider, and the pacer only
++    needs to be roughly right to stay under the provider's TPM ceiling,
++    not exact. Errs slightly high (rounds up) since overestimating just
++    costs a little throughput, while underestimating risks the exact 429s
++    this exists to prevent."""
++    return max(1, (len(text) // 4) + 1)
++
++
++class _RequestPacer:
++    """Sliding-window rate limiter over BOTH requests/minute AND
++    tokens/minute. Blocks the calling thread until issuing another
++    request would keep the process under both ceilings in any trailing
++    60s window. Process-wide and thread-safe.
++
++    Tracking tokens matters as much as tracking requests: a provider's
++    TPM ceiling is often far tighter relative to how this codebase
++    actually calls it than its RPM ceiling is (see config.py's
++    LLM_MAX_TOKENS_PER_MINUTE for the concrete numbers) — pacing by
++    request count alone still bursts straight through a token budget when
++    each request's prompt runs a few hundred tokens."""
++
++    def __init__(self, max_requests_per_minute: int, max_tokens_per_minute: int):
++        self.max_requests_per_minute = max(1, max_requests_per_minute)
++        self.max_tokens_per_minute = max(1, max_tokens_per_minute)
++        self._request_times: List[float] = []
++        self._token_events: List[tuple] = []  # (timestamp, token_count)
++        self._lock = threading.Lock()
++
++    def wait_for_slot(self, estimated_tokens: int) -> None:
++        while True:
++            with self._lock:
++                now = time.monotonic()
++                cutoff = now - 60
++                self._request_times = [t for t in self._request_times if t > cutoff]
++                self._token_events = [(t, n) for t, n in self._token_events if t > cutoff]
+ 
++                tokens_in_window = sum(n for _, n in self._token_events)
++                requests_ok = len(self._request_times) < self.max_requests_per_minute
++                tokens_ok = tokens_in_window + estimated_tokens <= self.max_tokens_per_minute
+ 
+-def _chat_completions_request(messages: List[dict]) -> str:
++                if requests_ok and tokens_ok:
++                    self._request_times.append(now)
++                    self._token_events.append((now, estimated_tokens))
++                    return
++
++                # Wait until whichever constraint is binding has room —
++                # i.e. until its oldest entry ages out of the window.
++                candidates = []
++                if not requests_ok and self._request_times:
++                    candidates.append(60 - (now - self._request_times[0]))
++                if not tokens_ok and self._token_events:
++                    candidates.append(60 - (now - self._token_events[0][0]))
++                sleep_for = min(candidates) if candidates else 1.0
++            time.sleep(max(sleep_for, 0.05))
++
++
++_pacer = _RequestPacer(LLM_MAX_REQUESTS_PER_MINUTE, LLM_MAX_TOKENS_PER_MINUTE)
++
++
++def _post_with_retry(payload: dict, headers: dict, estimated_tokens: int):
++    """POSTs the chat-completions request, retrying on 429/5xx per
++    LLM_MAX_RETRIES. Returns the successful Response, or re-raises the
++    last exception/HTTPError once retries are exhausted."""
++    last_exc = None
++    for attempt in range(LLM_MAX_RETRIES + 1):
++        _pacer.wait_for_slot(estimated_tokens)
++        try:
++            with _llm_semaphore:
++                resp = requests.post(
++                    f"{LLM_BASE_URL}/chat/completions", json=payload, headers=headers, timeout=60
++                )
++            if resp.status_code == 429 or resp.status_code >= 500:
++                if attempt >= LLM_MAX_RETRIES:
++                    resp.raise_for_status()
++                retry_after = resp.headers.get("Retry-After")
++                if retry_after is not None:
++                    try:
++                        delay = float(retry_after)
++                    except ValueError:
++                        delay = 2 ** attempt
++                else:
++                    # Exponential backoff with jitter — avoids every
++                    # waiting worker thread retrying in lockstep.
++                    delay = (2 ** attempt) + random.uniform(0, 0.5)
++                time.sleep(delay)
++                continue
++            resp.raise_for_status()
++            return resp
++        except requests.exceptions.RequestException as e:
++            last_exc = e
++            if attempt >= LLM_MAX_RETRIES:
++                raise
++            time.sleep((2 ** attempt) + random.uniform(0, 0.5))
++    if last_exc:
++        raise last_exc
++    raise RuntimeError("unreachable")  # pragma: no cover
++
++
++def _chat_completions_request(messages: List[dict], max_tokens: int = DEFAULT_MAX_TOKENS) -> str:
+     if not LLM_API_KEY:
+         return (
+             f"[AI explanation unavailable — LLM_API_KEY is not set for provider "
+@@ -34,17 +185,21 @@ def _chat_completions_request(messages: List[dict]) -> str:
+             f"a non-default provider) as environment variables.]"
+         )
+ 
+-    payload = {"model": LLM_MODEL, "messages": messages}
++    payload = {"model": LLM_MODEL, "messages": messages, "max_tokens": max_tokens}
+     headers = {
+         "Authorization": f"Bearer {LLM_API_KEY}",
+         "Content-Type": "application/json",
+     }
+ 
++    # Estimate this call's token footprint against the TPM budget: the
++    # prompt text itself, plus max_tokens reserved for the completion
++    # (providers count both input and output tokens toward TPM, and we
++    # don't know the actual completion length until after the call).
++    prompt_chars = sum(len(m.get("content", "")) for m in messages)
++    estimated_tokens = _estimate_tokens("x" * prompt_chars) + max_tokens
++
+     try:
+-        resp = requests.post(
+-            f"{LLM_BASE_URL}/chat/completions", json=payload, headers=headers, timeout=60
+-        )
+-        resp.raise_for_status()
++        resp = _post_with_retry(payload, headers, estimated_tokens)
+         data = resp.json()
+         return data["choices"][0]["message"]["content"].strip()
+     except requests.exceptions.ConnectionError:
+@@ -68,22 +223,25 @@ def _chat_completions_request(messages: List[dict]) -> str:
+         return f"[AI explanation failed: {e}]"
+ 
+ 
+-def call_llm_chat(prompt: str, system: Optional[str] = None) -> str:
+-    """Single-turn helper — used by rag.py's explain_issue()."""
++def call_llm_chat(prompt: str, system: Optional[str] = None, max_tokens: int = DEFAULT_MAX_TOKENS) -> str:
++    """Single-turn helper — used by rag.py's explain_issue() (two short
++    sections, ~120 words each -> default cap is plenty) and
++    ai_rename_suggester.py (a single short slug -> callers there pass a
++    much smaller max_tokens, see that module)."""
+     messages = []
+     if system:
+         messages.append({"role": "system", "content": system})
+     messages.append({"role": "user", "content": prompt})
+-    return _chat_completions_request(messages)
++    return _chat_completions_request(messages, max_tokens=max_tokens)
+ 
+ 
+-def call_llm_chat_conversation(messages: List[dict]) -> str:
++def call_llm_chat_conversation(messages: List[dict], max_tokens: int = DEFAULT_MAX_TOKENS) -> str:
+     """
+     Multi-turn version, used by chat.py's continue_chat(). The model sees
+     the whole conversation, not just the latest message.
+     messages: [{"role": "system"|"user"|"assistant", "content": "..."}]
+     """
+-    return _chat_completions_request(messages)
++    return _chat_completions_request(messages, max_tokens=max_tokens)
+ 
+ 
+ def call_ollama_embedding(text: str) -> List[float]:
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 651fce6..ac78df5 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -38,7 +38,7 @@ from .chat_commands import handle_chat_message
+ from .fix_planner import plan_fix
+ from .patch_generator import generate_patch
+ from .sandbox_validator import validate_patch_in_sandbox
+-from .fix_loop import attempt_validated_fix, attempt_validated_fix_all
++from .fix_loop import attempt_validated_fix, attempt_validated_fix_all, fixable_issues
+ from .fix_apply import build_fixed_project_zip, build_bulk_fixed_project_zip
+ from .job_cache import save_job, get_job
+ from .rate_limit import rate_limit_scan, rate_limit_llm
+@@ -400,17 +400,26 @@ def download_fixed_project(job_id: str, issue_id: str, _rl: None = Depends(rate_
+ 
+ 
+ @app.post("/api/fix-all/{job_id}", response_model=BulkFixResult)
+-def fix_all_endpoint(job_id: str, _rl: None = Depends(rate_limit_llm)):
++def fix_all_endpoint(job_id: str, include_low: bool = False, _rl: None = Depends(rate_limit_llm)):
+     """
+-    Runs the full plan -> patch -> sandbox-validate loop for EVERY issue
+-    in the job in one call (in parallel — see fix_loop.py's
+-    attempt_validated_fix_all), instead of requiring one manual "Fix"
+-    click per issue — the point when a project surfaces hundreds of
+-    findings. This call BLOCKS until every issue is done; for a project
+-    with a lot of issues, prefer /api/fix-all/{job_id}/start +
++    Runs the full plan -> patch -> sandbox-validate loop for EVERY
++    auto-fixable issue in the job in one call (in parallel — see
++    fix_loop.py's attempt_validated_fix_all), instead of requiring one
++    manual "Fix" click per issue — the point when a project surfaces
++    hundreds of findings. This call BLOCKS until every issue is done; for
++    a project with a lot of issues, prefer /api/fix-all/{job_id}/start +
+     /api/fix-all/{job_id}/progress instead, so the frontend can show
+     live progress rather than one long silent wait.
+ 
++    "EVERY issue" means the same set /api/scan reports by default:
++    isolated_duplicate findings are never included (fix_planner.py
++    refuses them outright), and low-severity findings are excluded unless
++    include_low=true is passed here too — matching /api/scan's own
++    include_low param, so a bulk-fix run's totals line up with whatever
++    "N issues found" count the person actually saw, instead of silently
++    processing a much larger internal list that includes findings the
++    report never showed them.
++
+     Nothing is applied to the real project here either (same "explicit
+     approval before real changes" rule as /api/fix) — this only plans,
+     patches, and sandbox-validates every issue and reports which ones got
+@@ -425,19 +434,23 @@ def fix_all_endpoint(job_id: str, _rl: None = Depends(rate_limit_llm)):
+             detail="Job not found. Jobs only live in memory — re-upload and re-scan if the server restarted.",
+         )
+ 
+-    result = attempt_validated_fix_all(job, job_id)
++    result = attempt_validated_fix_all(job, job_id, include_low=include_low)
+     job.last_bulk_fix_result = result
+     return result
+ 
+ 
+ @app.post("/api/fix-all/{job_id}/start", response_model=BulkFixProgress)
+-def fix_all_start_endpoint(job_id: str, _rl: None = Depends(rate_limit_llm)):
++def fix_all_start_endpoint(job_id: str, include_low: bool = False, _rl: None = Depends(rate_limit_llm)):
+     """
+     Kicks off the same bulk fix loop as POST /api/fix-all/{job_id}, but in
+     a background thread, and returns immediately with "status": "running"
+     instead of blocking until every issue is done. Poll
+     GET /api/fix-all/{job_id}/progress afterwards for live counts.
+ 
++    include_low mirrors /api/scan's own param — see fix_all_endpoint's
++    docstring for why this scope now matches what /api/scan reported by
++    default, rather than a larger internal count.
++
+     If a bulk run is already in progress for this job, returns its
+     current progress instead of starting a second one — only one bulk fix
+     runs per job at a time, so two "Fix all" clicks in a row (or a page
+@@ -456,7 +469,7 @@ def fix_all_start_endpoint(job_id: str, _rl: None = Depends(rate_limit_llm)):
+     job.bulk_fix_progress.update(
+         {
+             "status": "running",
+-            "total": len(job.issues),
++            "total": len(fixable_issues(job.issues, include_low=include_low)),
+             "processed": 0,
+             "fixed": 0,
+             "failed": 0,
+@@ -467,7 +480,9 @@ def fix_all_start_endpoint(job_id: str, _rl: None = Depends(rate_limit_llm)):
+ 
+     def _run_in_background():
+         try:
+-            result = attempt_validated_fix_all(job, job_id, progress=job.bulk_fix_progress)
++            result = attempt_validated_fix_all(
++                job, job_id, progress=job.bulk_fix_progress, include_low=include_low
++            )
+             job.last_bulk_fix_result = result
+             job.bulk_fix_progress["status"] = "done"
+         except Exception as e:
